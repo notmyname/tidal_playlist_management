@@ -1,0 +1,14 @@
+[project]
+name = "tidal-dedup"
+version = "0.1.0"
+description = "Remove duplicate tracks from a TIDAL playlist via the TIDAL API."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "tidalapi>=0.8.0",
+]
+
+[dependency-groups]
+dev = [
+    "ruff",
+]

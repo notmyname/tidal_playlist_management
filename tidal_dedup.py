@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""
+Clean up a TIDAL playlist.
+
+Two operations, selectable via flags (combine them to do both in one run):
+
+  --dedup               Remove repeated occurrences of the SAME track,
+                        keeping the first. Pair with --mode:
+                          --mode exact  (default) keys on track ID.
+                          --mode fuzzy  also collapses the same song under
+                                        different release IDs (album / deluxe /
+                                        remaster) via normalized (artist, title).
+  --remove-unfavorited  Remove tracks that are not in your TIDAL favorites
+                        (the "liked" tracks on your account).
+
+Accepts a full TIDAL playlist URL or a bare playlist UUID.
+
+Default is a DRY RUN. Pass --apply to actually mutate the playlist.
+
+Usage:
+    uv run tidal_dedup.py "<url-or-uuid>" --dedup                       # preview
+    uv run tidal_dedup.py "<url-or-uuid>" --dedup --apply               # commit
+    uv run tidal_dedup.py "<url-or-uuid>" --dedup --mode fuzzy --apply
+    uv run tidal_dedup.py "<url-or-uuid>" --remove-unfavorited --apply
+    uv run tidal_dedup.py "<url-or-uuid>" --dedup --remove-unfavorited --apply
+
+First run opens an OAuth link in your terminal; the session is cached to
+tidal_session.json so later runs skip the login.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import unicodedata
+
+import tidalapi
+from tidalapi.playlist import UserPlaylist
+
+SESSION_FILE = "tidal_session.json"
+
+# Matches a standard UUID anywhere in the input (URL or bare).
+UUID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+    re.IGNORECASE,
+)
+
+
+def parse_playlist_id(arg: str) -> str:
+    """Extract a playlist UUID from any TIDAL URL form, or accept a bare UUID.
+
+    Handles:
+      https://tidal.com/browse/playlist/<UUID>
+      https://tidal.com/playlist/<UUID>
+      https://listen.tidal.com/playlist/<UUID>
+      ...with or without query strings / trailing slashes
+      <UUID>
+    """
+    m = UUID_RE.search(arg.strip())
+    if not m:
+        sys.exit(f"Could not find a playlist UUID in: {arg!r}")
+    return m.group(0)
+
+
+def get_session() -> tidalapi.Session:
+    session = tidalapi.Session()
+    if os.path.exists(SESSION_FILE):
+        try:
+            with open(SESSION_FILE) as f:
+                data = json.load(f)
+            ok = session.load_oauth_session(
+                data["token_type"],
+                data["access_token"],
+                data.get("refresh_token"),
+                data.get("expiry_time"),
+            )
+            if ok and session.check_login():
+                return session
+        except Exception:
+            pass  # fall through to interactive login
+
+    # Interactive login: prints a link.tidal.com URL to authorize in a browser.
+    session.login_oauth_simple()
+    if not session.check_login():
+        sys.exit("Login failed.")
+
+    with open(SESSION_FILE, "w") as f:
+        json.dump(
+            {
+                "token_type": session.token_type,
+                "access_token": session.access_token,
+                "refresh_token": session.refresh_token,
+                "expiry_time": session.expiry_time.isoformat()
+                if session.expiry_time
+                else None,
+            },
+            f,
+        )
+    os.chmod(SESSION_FILE, 0o600)  # tokens are sensitive; lock the file down
+    return session
+
+
+def fetch_all_tracks(playlist) -> list:
+    """Page through the playlist; .tracks() caps at 100 per call."""
+    tracks, offset = [], 0
+    while True:
+        batch = playlist.tracks(limit=100, offset=offset)
+        if not batch:
+            break
+        tracks.extend(batch)
+        offset += len(batch)
+        if len(batch) < 100:
+            break
+    return tracks
+
+
+def fetch_favorite_ids(session) -> set:
+    """Collect the IDs of every track the user has favorited (liked).
+
+    The offset advances by a fixed page size rather than by len(batch):
+    tidalapi drops favorites it can't fully parse (e.g. tracks unavailable in
+    your region), so a 100-item server page can return fewer than 100 tracks.
+    Stepping by len(batch) would mistake a short page for the end and stop
+    early; stepping by the page size keeps us aligned to the server's paging
+    until an empty page signals the real end.
+    """
+    favorites = session.user.favorites
+    ids, offset, page = set(), 0, 100
+    while True:
+        batch = favorites.tracks(limit=page, offset=offset)
+        if not batch:
+            break
+        ids.update(t.id for t in batch)
+        offset += page
+    return ids
+
+
+def norm(s: str) -> str:
+    """Normalize for fuzzy matching: strip accents, parens/brackets, punctuation."""
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    s = re.sub(r"[\(\[].*?[\)\]]", "", s)        # drop "(Remastered)", "[Live]" etc.
+    s = re.sub(r"[^a-z0-9]+", " ", s.lower())
+    return s.strip()
+
+
+def find_dupes(tracks: list, mode: str):
+    """Return [(index, track), ...] to remove, keeping first occurrence of each key."""
+    seen, to_remove = set(), []
+    for i, t in enumerate(tracks):
+        if mode == "exact":
+            key = t.id
+        else:  # fuzzy
+            artist = t.artist.name if t.artist else ""
+            key = (norm(artist), norm(t.name))
+        if key in seen:
+            to_remove.append((i, t))
+        else:
+            seen.add(key)
+    return to_remove
+
+
+def find_unfavorited(tracks: list, favorite_ids: set):
+    """Return [(index, track), ...] for tracks not in the user's favorites."""
+    return [(i, t) for i, t in enumerate(tracks) if t.id not in favorite_ids]
+
+
+def compute_removals(tracks, *, dedup_mode, remove_unfavorited, favorite_ids):
+    """Map each playlist index slated for removal to (track, reason).
+
+    Operations are unioned: a track flagged by more than one operation is
+    listed once, under the first reason that flagged it.
+    """
+    to_remove = {}
+    if dedup_mode:
+        for idx, t in find_dupes(tracks, dedup_mode):
+            to_remove.setdefault(idx, (t, "duplicate"))
+    if remove_unfavorited:
+        for idx, t in find_unfavorited(tracks, favorite_ids):
+            to_remove.setdefault(idx, (t, "not favorited"))
+    return to_remove
+
+
+def preview(session, playlist_id, *, dedup_mode, remove_unfavorited, favorite_ids):
+    playlist = UserPlaylist(session, playlist_id)
+    tracks = fetch_all_tracks(playlist)
+    print(f"Playlist: {playlist.name!r}")
+    print(f"Total tracks: {len(tracks)}")
+    to_remove = compute_removals(
+        tracks,
+        dedup_mode=dedup_mode,
+        remove_unfavorited=remove_unfavorited,
+        favorite_ids=favorite_ids,
+    )
+    if not to_remove:
+        print("Nothing to remove. Nothing to do.")
+        return False
+    print(f"\nTracks to remove: {len(to_remove)}\n")
+    for idx in sorted(to_remove):
+        t, reason = to_remove[idx]
+        artist = t.artist.name if t.artist else "?"
+        print(f"  [{idx:>4}] ({reason}) {artist} - {t.name}")
+    return True
+
+
+def apply_removals(
+    session,
+    playlist_id,
+    *,
+    dedup_mode,
+    remove_unfavorited,
+    favorite_ids,
+    max_passes: int = 10,
+) -> int:
+    """Remove flagged tracks in passes. Each pass re-fetches fresh state (fresh
+    etag), so sequential removals on an 800+ track playlist stay robust against
+    the 412 / etag-mismatch errors that can crop up mid-run. Idempotent: safe to
+    re-run."""
+    total_removed = 0
+    for _ in range(max_passes):
+        playlist = UserPlaylist(session, playlist_id)
+        tracks = fetch_all_tracks(playlist)
+        to_remove = compute_removals(
+            tracks,
+            dedup_mode=dedup_mode,
+            remove_unfavorited=remove_unfavorited,
+            favorite_ids=favorite_ids,
+        )
+        if not to_remove:
+            break
+        removed = 0
+        try:
+            # Bottom-up so indices stay valid as the list shrinks.
+            for idx in sorted(to_remove, reverse=True):
+                playlist.remove_by_index(idx)
+                removed += 1
+        except Exception as e:
+            print(f"  pass hit an error after {removed} removals ({e}); "
+                  f"re-fetching and continuing...")
+        total_removed += removed
+        if removed == 0:
+            print("Could not make progress; stopping.")
+            break
+    return total_removed
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Clean up a TIDAL playlist.")
+    ap.add_argument("playlist", help="TIDAL playlist URL or UUID")
+    ap.add_argument("--dedup", action="store_true",
+                    help="Remove duplicate tracks")
+    ap.add_argument("--mode", choices=["exact", "fuzzy"], default="exact",
+                    help="Dedup matching mode (used with --dedup)")
+    ap.add_argument("--remove-unfavorited", action="store_true",
+                    help="Remove tracks that are not in your TIDAL favorites")
+    ap.add_argument("--apply", action="store_true",
+                    help="Actually remove tracks (default is dry run)")
+    args = ap.parse_args()
+
+    if not args.dedup and not args.remove_unfavorited:
+        ap.error("Choose at least one operation: --dedup and/or --remove-unfavorited")
+
+    playlist_id = parse_playlist_id(args.playlist)
+    session = get_session()
+
+    dedup_mode = args.mode if args.dedup else None
+    favorite_ids = set()
+    if args.remove_unfavorited:
+        favorite_ids = fetch_favorite_ids(session)
+        print(f"Favorites: {len(favorite_ids)} liked track(s)")
+
+    has_removals = preview(
+        session,
+        playlist_id,
+        dedup_mode=dedup_mode,
+        remove_unfavorited=args.remove_unfavorited,
+        favorite_ids=favorite_ids,
+    )
+    if not has_removals:
+        return
+    if not args.apply:
+        print("\nDry run. Re-run with --apply to remove these.")
+        return
+
+    print("\nRemoving...")
+    removed = apply_removals(
+        session,
+        playlist_id,
+        dedup_mode=dedup_mode,
+        remove_unfavorited=args.remove_unfavorited,
+        favorite_ids=favorite_ids,
+    )
+    print(f"Done. Removed {removed} track(s).")
+
+
+if __name__ == "__main__":
+    main()

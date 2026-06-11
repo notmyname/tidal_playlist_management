@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+
+# Contains live OAuth tokens — never commit
+tidal_session.json
