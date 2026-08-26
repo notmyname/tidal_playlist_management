@@ -12,6 +12,10 @@ Two operations, selectable via flags (combine them to do both in one run):
                                         remaster) via normalized (artist, title).
   --remove-unfavorited  Remove tracks that are not in your TIDAL favorites
                         (the "liked" tracks on your account).
+  --add-favorites       Add favorited tracks that are missing from the playlist.
+
+When --add-favorites is combined with a removal operation, tracks are added
+first, then removals run against the resulting playlist.
 
 Accepts a full TIDAL playlist URL or a bare playlist UUID.
 
@@ -22,6 +26,7 @@ Usage:
     uv run tidal_dedup.py "<url-or-uuid>" --dedup --apply               # commit
     uv run tidal_dedup.py "<url-or-uuid>" --dedup --mode fuzzy --apply
     uv run tidal_dedup.py "<url-or-uuid>" --remove-unfavorited --apply
+    uv run tidal_dedup.py "<url-or-uuid>" --add-favorites --apply
     uv run tidal_dedup.py "<url-or-uuid>" --dedup --remove-unfavorited --apply
 
 First run opens an OAuth link in your terminal; the session is cached to
@@ -115,8 +120,8 @@ def fetch_all_tracks(playlist) -> list:
     return tracks
 
 
-def fetch_favorite_ids(session) -> set:
-    """Collect the IDs of every track the user has favorited (liked).
+def fetch_favorites(session) -> list:
+    """Collect every track the user has favorited (liked).
 
     The offset advances by a fixed page size rather than by len(batch):
     tidalapi drops favorites it can't fully parse (e.g. tracks unavailable in
@@ -126,14 +131,14 @@ def fetch_favorite_ids(session) -> set:
     until an empty page signals the real end.
     """
     favorites = session.user.favorites
-    ids, offset, page = set(), 0, 100
+    tracks, offset, page = [], 0, 100
     while True:
         batch = favorites.tracks(limit=page, offset=offset)
         if not batch:
             break
-        ids.update(t.id for t in batch)
+        tracks.extend(batch)
         offset += page
-    return ids
+    return tracks
 
 
 def norm(s: str) -> str:
@@ -165,6 +170,22 @@ def find_unfavorited(tracks: list, favorite_ids: set):
     return [(i, t) for i, t in enumerate(tracks) if t.id not in favorite_ids]
 
 
+def find_missing_favorites(tracks: list, favorites: list):
+    """Return favorited tracks that aren't already in the playlist.
+
+    Matching is by track ID, in favorites order. A favorite listed twice (the
+    same ID under two entries) is added once.
+    """
+    present = {t.id for t in tracks}
+    missing, seen = [], set()
+    for t in favorites:
+        if t.id in present or t.id in seen:
+            continue
+        seen.add(t.id)
+        missing.append(t)
+    return missing
+
+
 def compute_removals(tracks, *, dedup_mode, remove_unfavorited, favorite_ids):
     """Map each playlist index slated for removal to (track, reason).
 
@@ -181,26 +202,73 @@ def compute_removals(tracks, *, dedup_mode, remove_unfavorited, favorite_ids):
     return to_remove
 
 
-def preview(session, playlist_id, *, dedup_mode, remove_unfavorited, favorite_ids):
+def preview(
+    session, playlist_id, *, dedup_mode, remove_unfavorited, add_favorites, favorites
+):
+    """Print planned changes. Returns True if there is anything to do.
+
+    Both lists are computed against the playlist as it stands now, so when
+    additions and removals are combined the removal list doesn't account for
+    the tracks about to be added.
+    """
     playlist = UserPlaylist(session, playlist_id)
     tracks = fetch_all_tracks(playlist)
+    favorite_ids = {t.id for t in favorites}
     print(f"Playlist: {playlist.name!r}")
     print(f"Total tracks: {len(tracks)}")
+
+    to_add = find_missing_favorites(tracks, favorites) if add_favorites else []
     to_remove = compute_removals(
         tracks,
         dedup_mode=dedup_mode,
         remove_unfavorited=remove_unfavorited,
         favorite_ids=favorite_ids,
     )
-    if not to_remove:
-        print("Nothing to remove. Nothing to do.")
+    if not to_add and not to_remove:
+        print("Nothing to add or remove. Nothing to do.")
         return False
-    print(f"\nTracks to remove: {len(to_remove)}\n")
-    for idx in sorted(to_remove):
-        t, reason = to_remove[idx]
-        artist = t.artist.name if t.artist else "?"
-        print(f"  [{idx:>4}] ({reason}) {artist} - {t.name}")
+
+    if to_add:
+        print(f"\nTracks to add: {len(to_add)}\n")
+        for t in to_add:
+            artist = t.artist.name if t.artist else "?"
+            print(f"  (favorite) {artist} - {t.name}")
+    if to_remove:
+        print(f"\nTracks to remove: {len(to_remove)}\n")
+        for idx in sorted(to_remove):
+            t, reason = to_remove[idx]
+            artist = t.artist.name if t.artist else "?"
+            print(f"  [{idx:>4}] ({reason}) {artist} - {t.name}")
     return True
+
+
+def apply_additions(session, playlist_id, favorites, batch: int = 100) -> int:
+    """Append favorited tracks missing from the playlist, in favorites order.
+
+    Adds in batches (the API caps a single add) and re-fetches between batches
+    for a fresh etag, matching how removals are done.
+    """
+    total_added, skipped = 0, set()
+    while True:
+        playlist = UserPlaylist(session, playlist_id)
+        tracks = fetch_all_tracks(playlist)
+        to_add = [
+            t
+            for t in find_missing_favorites(tracks, favorites)
+            if str(t.id) not in skipped
+        ]
+        if not to_add:
+            break
+        ids = [t.id for t in to_add[:batch]]
+        added = playlist.add(ids)
+        total_added += len(added)
+        # TIDAL silently drops tracks it won't add (unavailable in your region,
+        # say). Remember those so the next pass doesn't retry them forever.
+        rejected = {str(i) for i in ids} - {str(i) for i in added}
+        if rejected:
+            print(f"  {len(rejected)} track(s) could not be added; skipping them.")
+            skipped.update(rejected)
+    return total_added
 
 
 def apply_removals(
@@ -253,44 +321,60 @@ def main():
                     help="Dedup matching mode (used with --dedup)")
     ap.add_argument("--remove-unfavorited", action="store_true",
                     help="Remove tracks that are not in your TIDAL favorites")
+    ap.add_argument("--add-favorites", action="store_true",
+                    help="Add favorited tracks that are missing from the playlist")
     ap.add_argument("--apply", action="store_true",
-                    help="Actually remove tracks (default is dry run)")
+                    help="Actually change the playlist (default is dry run)")
     args = ap.parse_args()
 
-    if not args.dedup and not args.remove_unfavorited:
-        ap.error("Choose at least one operation: --dedup and/or --remove-unfavorited")
+    if not args.dedup and not args.remove_unfavorited and not args.add_favorites:
+        ap.error("Choose at least one operation: --dedup, --remove-unfavorited "
+                 "and/or --add-favorites")
 
     playlist_id = parse_playlist_id(args.playlist)
     session = get_session()
 
     dedup_mode = args.mode if args.dedup else None
-    favorite_ids = set()
-    if args.remove_unfavorited:
-        favorite_ids = fetch_favorite_ids(session)
-        print(f"Favorites: {len(favorite_ids)} liked track(s)")
+    favorites = []
+    if args.remove_unfavorited or args.add_favorites:
+        favorites = fetch_favorites(session)
+        print(f"Favorites: {len(favorites)} liked track(s)")
 
-    has_removals = preview(
+    has_changes = preview(
         session,
         playlist_id,
         dedup_mode=dedup_mode,
         remove_unfavorited=args.remove_unfavorited,
-        favorite_ids=favorite_ids,
+        add_favorites=args.add_favorites,
+        favorites=favorites,
     )
-    if not has_removals:
+    if not has_changes:
         return
     if not args.apply:
-        print("\nDry run. Re-run with --apply to remove these.")
+        print("\nDry run. Re-run with --apply to make these changes.")
         return
 
-    print("\nRemoving...")
-    removed = apply_removals(
-        session,
-        playlist_id,
-        dedup_mode=dedup_mode,
-        remove_unfavorited=args.remove_unfavorited,
-        favorite_ids=favorite_ids,
-    )
-    print(f"Done. Removed {removed} track(s).")
+    # Add first: removals re-fetch the playlist, so they see the new tracks and
+    # can still weed out duplicates the additions introduced.
+    added = 0
+    if args.add_favorites:
+        print("\nAdding...")
+        added = apply_additions(session, playlist_id, favorites)
+        print(f"Added {added} track(s).")
+
+    removed = 0
+    if dedup_mode or args.remove_unfavorited:
+        print("\nRemoving...")
+        removed = apply_removals(
+            session,
+            playlist_id,
+            dedup_mode=dedup_mode,
+            remove_unfavorited=args.remove_unfavorited,
+            favorite_ids={t.id for t in favorites},
+        )
+        print(f"Removed {removed} track(s).")
+
+    print(f"\nDone. Added {added}, removed {removed}.")
 
 
 if __name__ == "__main__":

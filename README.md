@@ -1,10 +1,11 @@
 # tidal-dedup
 
-Clean up a TIDAL playlist. Two operations you can run on their own or together:
+Clean up a TIDAL playlist. Three operations you can run on their own or together:
 
 - **`--dedup`** — remove duplicate tracks (keeps the first occurrence).
 - **`--remove-unfavorited`** — remove tracks that aren't in your TIDAL favorites
   (your "liked" tracks).
+- **`--add-favorites`** — add favorited tracks that are missing from the playlist.
 
 ## Requirements
 
@@ -32,8 +33,9 @@ That reads `pyproject.toml`, downloads Python 3.12 if needed (pinned in
 
 ## Usage
 
-Pick at least one operation (`--dedup`, `--remove-unfavorited`, or both).
-Default is a **dry run** — it prints what it *would* remove and changes nothing.
+Pick at least one operation (`--dedup`, `--remove-unfavorited`,
+`--add-favorites`, or any combination). Default is a **dry run** — it prints
+what it *would* change and changes nothing.
 
 ```sh
 # Preview duplicates (no changes)
@@ -45,16 +47,22 @@ uv run tidal_dedup.py "https://tidal.com/browse/playlist/<UUID>" --dedup --apply
 # Remove tracks you haven't favorited
 uv run tidal_dedup.py "https://tidal.com/browse/playlist/<UUID>" --remove-unfavorited --apply
 
-# Do both in one pass
-uv run tidal_dedup.py "https://tidal.com/browse/playlist/<UUID>" --dedup --remove-unfavorited --apply
+# Add liked tracks that aren't in the playlist yet
+uv run tidal_dedup.py "https://tidal.com/browse/playlist/<UUID>" --add-favorites --apply
+
+# Make the playlist match your favorites exactly
+uv run tidal_dedup.py "https://tidal.com/browse/playlist/<UUID>" --add-favorites --remove-unfavorited --apply
 ```
 
 The playlist argument accepts any TIDAL URL form
 (`tidal.com/browse/playlist/...`, `listen.tidal.com/playlist/...`, etc.) or a
 bare playlist UUID. Quote the URL so your shell doesn't choke on `?`/`&`.
 
-When both operations are selected, the removal lists are merged — a track is
-removed once even if it's both a duplicate and unfavorited.
+When both removal operations are selected, the removal lists are merged — a
+track is removed once even if it's both a duplicate and unfavorited.
+
+`--add-favorites` runs before any removals, so removals see the tracks that
+were just added.
 
 ### Dedup modes
 
@@ -71,6 +79,18 @@ removed once even if it's both a duplicate and unfavorited.
 ("liked") list and removes the rest. Matching is by track ID, so a song
 favorited under a different release (album vs. single) won't count as favorited
 — preview first to be sure.
+
+### Adding favorited tracks
+
+`--add-favorites` appends every favorite that isn't already in the playlist,
+in favorites order, at the end. Matching is by track ID, so a song already in
+the playlist under a different release ID gets added again as a second copy.
+Tracks TIDAL refuses to add (unavailable in your region, say) are reported and
+skipped.
+
+Combining `--add-favorites` with `--dedup --mode fuzzy` is not stable across
+runs: fuzzy dedup drops the alternate release, and the next `--add-favorites`
+run puts it back.
 
 ## Authentication
 
