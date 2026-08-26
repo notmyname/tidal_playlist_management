@@ -13,9 +13,14 @@ Two operations, selectable via flags (combine them to do both in one run):
   --remove-unfavorited  Remove tracks that are not in your TIDAL favorites
                         (the "liked" tracks on your account).
   --add-favorites       Add favorited tracks that are missing from the playlist.
+  --retry-unaddable     Retry favorites TIDAL refused to add on an earlier run.
 
 When --add-favorites is combined with a removal operation, tracks are added
 first, then removals run against the resulting playlist.
+
+Favorites TIDAL refuses to add (unavailable in your region, say) are recorded
+in unaddable.json and skipped on later runs, so they aren't retried forever.
+Pass --retry-unaddable to try them once more.
 
 Accepts a full TIDAL playlist URL or a bare playlist UUID.
 
@@ -27,6 +32,7 @@ Usage:
     uv run tidal_dedup.py "<url-or-uuid>" --dedup --mode fuzzy --apply
     uv run tidal_dedup.py "<url-or-uuid>" --remove-unfavorited --apply
     uv run tidal_dedup.py "<url-or-uuid>" --add-favorites --apply
+    uv run tidal_dedup.py "<url-or-uuid>" --add-favorites --retry-unaddable --apply
     uv run tidal_dedup.py "<url-or-uuid>" --dedup --remove-unfavorited --apply
 
 First run opens an OAuth link in your terminal; the session is cached to
@@ -44,6 +50,7 @@ import tidalapi
 from tidalapi.playlist import UserPlaylist
 
 SESSION_FILE = "tidal_session.json"
+UNADDABLE_FILE = "unaddable.json"
 
 # Matches a standard UUID anywhere in the input (URL or bare).
 UUID_RE = re.compile(
@@ -104,6 +111,33 @@ def get_session() -> tidalapi.Session:
         )
     os.chmod(SESSION_FILE, 0o600)  # tokens are sensitive; lock the file down
     return session
+
+
+def load_unaddable(playlist_id: str) -> dict:
+    """Tracks TIDAL refused to add to this playlist, as {track id: label}.
+
+    Keyed by playlist so one refusal doesn't suppress the track everywhere.
+    """
+    try:
+        with open(UNADDABLE_FILE) as f:
+            return json.load(f).get(playlist_id, {})
+    except (OSError, ValueError):
+        return {}
+
+
+def save_unaddable(playlist_id: str, entries: dict) -> None:
+    """Replace this playlist's unaddable list, leaving other playlists' alone."""
+    try:
+        with open(UNADDABLE_FILE) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    if entries:
+        data[playlist_id] = entries
+    else:
+        data.pop(playlist_id, None)
+    with open(UNADDABLE_FILE, "w") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
 
 
 def fetch_all_tracks(playlist) -> list:
@@ -203,7 +237,14 @@ def compute_removals(tracks, *, dedup_mode, remove_unfavorited, favorite_ids):
 
 
 def preview(
-    session, playlist_id, *, dedup_mode, remove_unfavorited, add_favorites, favorites
+    session,
+    playlist_id,
+    *,
+    dedup_mode,
+    remove_unfavorited,
+    add_favorites,
+    favorites,
+    unaddable,
 ):
     """Print planned changes. Returns True if there is anything to do.
 
@@ -217,13 +258,22 @@ def preview(
     print(f"Playlist: {playlist.name!r}")
     print(f"Total tracks: {len(tracks)}")
 
-    to_add = find_missing_favorites(tracks, favorites) if add_favorites else []
+    to_add, blocked = [], []
+    if add_favorites:
+        for t in find_missing_favorites(tracks, favorites):
+            (blocked if str(t.id) in unaddable else to_add).append(t)
     to_remove = compute_removals(
         tracks,
         dedup_mode=dedup_mode,
         remove_unfavorited=remove_unfavorited,
         favorite_ids=favorite_ids,
     )
+    if blocked:
+        print(f"\nSkipping {len(blocked)} track(s) TIDAL refused earlier "
+              f"(--retry-unaddable to try again):\n")
+        for t in blocked:
+            artist = t.artist.name if t.artist else "?"
+            print(f"  (unaddable) {artist} - {t.name}")
     if not to_add and not to_remove:
         print("Nothing to add or remove. Nothing to do.")
         return False
@@ -242,32 +292,42 @@ def preview(
     return True
 
 
-def apply_additions(session, playlist_id, favorites, batch: int = 100) -> int:
+def apply_additions(
+    session, playlist_id, favorites, *, unaddable, batch: int = 100
+) -> int:
     """Append favorited tracks missing from the playlist, in favorites order.
 
     Adds in batches (the API caps a single add) and re-fetches between batches
-    for a fresh etag, matching how removals are done.
+    for a fresh etag, matching how removals are done. `unaddable` is the skip
+    list loaded from disk; it is updated in place and written back, so tracks
+    TIDAL refuses are not retried on later runs.
     """
-    total_added, skipped = 0, set()
+    total_added = 0
     while True:
         playlist = UserPlaylist(session, playlist_id)
         tracks = fetch_all_tracks(playlist)
         to_add = [
             t
             for t in find_missing_favorites(tracks, favorites)
-            if str(t.id) not in skipped
+            if str(t.id) not in unaddable
         ]
         if not to_add:
             break
-        ids = [t.id for t in to_add[:batch]]
-        added = playlist.add(ids)
+        batch_tracks = to_add[:batch]
+        added = {str(i) for i in playlist.add([t.id for t in batch_tracks])}
         total_added += len(added)
         # TIDAL silently drops tracks it won't add (unavailable in your region,
-        # say). Remember those so the next pass doesn't retry them forever.
-        rejected = {str(i) for i in ids} - {str(i) for i in added}
+        # say). Record those so this pass — and later runs — leave them alone.
+        rejected = [t for t in batch_tracks if str(t.id) not in added]
         if rejected:
-            print(f"  {len(rejected)} track(s) could not be added; skipping them.")
-            skipped.update(rejected)
+            print(f"  {len(rejected)} track(s) could not be added; "
+                  f"recording them in {UNADDABLE_FILE}.")
+            for t in rejected:
+                artist = t.artist.name if t.artist else "?"
+                unaddable[str(t.id)] = f"{artist} - {t.name}"
+    # Always write: a retry run starts from an empty list, so this clears out
+    # entries that went through this time.
+    save_unaddable(playlist_id, unaddable)
     return total_added
 
 
@@ -323,6 +383,9 @@ def main():
                     help="Remove tracks that are not in your TIDAL favorites")
     ap.add_argument("--add-favorites", action="store_true",
                     help="Add favorited tracks that are missing from the playlist")
+    ap.add_argument("--retry-unaddable", action="store_true",
+                    help="Retry favorites TIDAL refused to add on an earlier run "
+                         f"(recorded in {UNADDABLE_FILE})")
     ap.add_argument("--apply", action="store_true",
                     help="Actually change the playlist (default is dry run)")
     args = ap.parse_args()
@@ -340,6 +403,10 @@ def main():
         favorites = fetch_favorites(session)
         print(f"Favorites: {len(favorites)} liked track(s)")
 
+    # A retry run starts with an empty skip list, so every previously refused
+    # track gets one more attempt.
+    unaddable = {} if args.retry_unaddable else load_unaddable(playlist_id)
+
     has_changes = preview(
         session,
         playlist_id,
@@ -347,6 +414,7 @@ def main():
         remove_unfavorited=args.remove_unfavorited,
         add_favorites=args.add_favorites,
         favorites=favorites,
+        unaddable=unaddable,
     )
     if not has_changes:
         return
@@ -359,7 +427,9 @@ def main():
     added = 0
     if args.add_favorites:
         print("\nAdding...")
-        added = apply_additions(session, playlist_id, favorites)
+        added = apply_additions(
+            session, playlist_id, favorites, unaddable=unaddable
+        )
         print(f"Added {added} track(s).")
 
     removed = 0

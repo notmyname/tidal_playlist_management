@@ -4,3 +4,6 @@ __pycache__/
 
 # Contains live OAuth tokens — never commit
 tidal_session.json
+
+# Local record of tracks TIDAL refused to add
+unaddable.json

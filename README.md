@@ -50,6 +50,9 @@ uv run tidal_dedup.py "https://tidal.com/browse/playlist/<UUID>" --remove-unfavo
 # Add liked tracks that aren't in the playlist yet
 uv run tidal_dedup.py "https://tidal.com/browse/playlist/<UUID>" --add-favorites --apply
 
+# Same, but give previously refused tracks another try
+uv run tidal_dedup.py "https://tidal.com/browse/playlist/<UUID>" --add-favorites --retry-unaddable --apply
+
 # Make the playlist match your favorites exactly
 uv run tidal_dedup.py "https://tidal.com/browse/playlist/<UUID>" --add-favorites --remove-unfavorited --apply
 ```
@@ -85,8 +88,19 @@ favorited under a different release (album vs. single) won't count as favorited
 `--add-favorites` appends every favorite that isn't already in the playlist,
 in favorites order, at the end. Matching is by track ID, so a song already in
 the playlist under a different release ID gets added again as a second copy.
-Tracks TIDAL refuses to add (unavailable in your region, say) are reported and
-skipped.
+
+Tracks TIDAL refuses to add — unavailable in your region, say — are reported
+and recorded in `unaddable.json`, keyed by playlist. Later runs skip them, so
+a handful of unavailable favorites doesn't mean a doomed add attempt on every
+run. The dry-run preview lists what it's skipping and why.
+
+`--retry-unaddable` ignores that record for one run and tries every refused
+track again. Anything that still fails goes back on the list; anything that
+succeeds is dropped from it. Use it after moving country, or when a track
+you expected has gone missing from the playlist.
+
+`unaddable.json` is plain JSON (`{playlist UUID: {track ID: "artist - title"}}`)
+and gitignored. Delete it to clear the record entirely.
 
 Combining `--add-favorites` with `--dedup --mode fuzzy` is not stable across
 runs: fuzzy dedup drops the alternate release, and the next `--add-favorites`
